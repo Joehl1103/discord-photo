@@ -1,0 +1,655 @@
+<!DOCTYPE html>
+<!--
+  Discord Camera PWA
+  ==================
+  A single self-contained progressive web app that captures photos with the
+  device camera and posts them to a Discord channel via a webhook.
+
+  Notes / limitations:
+  - getUserMedia() requires a secure context (HTTPS) in production. It also
+    works on http://localhost for local testing. On plain HTTP over a network
+    address the camera will be blocked by the browser; the app shows a warning
+    banner in that case.
+  - iOS Safari quirks:
+      * Camera only works in Safari (and apps using the Safari view); some
+        in-app browsers (e.g. inside other apps) block getUserMedia.
+      * The <video> element must have `playsinline` (and muted) or iOS opens a
+        fullscreen native player instead of inline preview.
+      * Switching cameras requires stopping the existing stream first; iOS does
+        not allow two live capture streams at once.
+  - Discord webhook CORS: Discord's webhook endpoint returns permissive CORS
+    headers for POST with multipart/form-data, so a browser fetch() works. Do
+    NOT add a custom Content-Type header — let the browser set the multipart
+    boundary automatically, otherwise the upload fails.
+-->
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="theme-color" content="#0f0f0f">
+  <title>Discord Camera</title>
+
+  <!-- Inline PWA manifest via data URI so the whole app stays in one file -->
+  <link rel="manifest" href='data:application/manifest+json,{"id":"/","name":"Discord Camera","short_name":"DiscordCam","start_url":".","scope":".","display":"standalone","orientation":"portrait","background_color":"%230f0f0f","theme_color":"%230f0f0f","icons":[{"src":"data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 192 192%27%3E%3Crect width=%27192%27 height=%27192%27 rx=%2742%27 fill=%27%235865F2%27/%3E%3Cg fill=%27%23fff%27%3E%3Ccircle cx=%2796%27 cy=%27104%27 r=%2730%27/%3E%3Crect x=%2756%27 y=%2756%27 width=%2780%27 height=%2716%27 rx=%278%27/%3E%3C/g%3E%3C/svg%3E","sizes":"192x192 512x512 any","type":"image/svg+xml","purpose":"any maskable"}]}'>
+  <!-- Android Chrome PWA install hints (in addition to the manifest above) -->
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 192 192%27%3E%3Crect width=%27192%27 height=%27192%27 rx=%2742%27 fill=%27%235865F2%27/%3E%3Cg fill=%27%23fff%27%3E%3Ccircle cx=%2796%27 cy=%27104%27 r=%2730%27/%3E%3Crect x=%2756%27 y=%2756%27 width=%2780%27 height=%2716%27 rx=%278%27/%3E%3C/g%3E%3C/svg%3E">
+
+  <style>
+    :root {
+      --bg: #0f0f0f;
+      --fg: #ffffff;
+      --blurple: #5865F2;
+      --blurple-dark: #4752c4;
+      --muted: #9aa0a6;
+      --panel: #1a1a1d;
+      --ok: #3ba55d;
+      --err: #ed4245;
+    }
+
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+
+    html, body {
+      margin: 0;
+      height: 100%;
+      background: var(--bg);
+      color: var(--fg);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      overflow: hidden;
+      overscroll-behavior: none;
+    }
+
+    /* App fills the viewport, accounting for iOS safe areas */
+    #app {
+      position: fixed;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+    }
+
+    /* ---- Camera / preview stage ---- */
+    #stage {
+      position: relative;
+      flex: 1;
+      overflow: hidden;
+      background: #000;
+    }
+
+    #video, #photo {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+    }
+
+    /* Mirror the front camera preview so it feels like a mirror */
+    #video.mirror { transform: scaleX(-1); }
+
+    #photo { display: none; background: #000; }
+    body.reviewing #video { display: none; }
+    body.reviewing #photo { display: block; }
+
+    canvas { display: none; }
+
+    /* ---- Top bar ---- */
+    #topbar {
+      position: absolute;
+      top: 0; left: 0; right: 0;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: calc(env(safe-area-inset-top) + 12px) 16px 12px;
+      background: linear-gradient(to bottom, rgba(0,0,0,0.55), rgba(0,0,0,0));
+      z-index: 5;
+    }
+
+    .icon-btn {
+      width: 48px;
+      height: 48px;
+      min-width: 48px;
+      border: none;
+      border-radius: 50%;
+      background: rgba(0,0,0,0.45);
+      color: var(--fg);
+      font-size: 22px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+    }
+    .icon-btn:active { background: rgba(0,0,0,0.75); }
+
+    /* ---- Bottom controls (capture view) ---- */
+    #controls {
+      position: absolute;
+      bottom: 0; left: 0; right: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 48px;
+      padding: 24px 24px calc(env(safe-area-inset-bottom) + 28px);
+      background: linear-gradient(to top, rgba(0,0,0,0.6), rgba(0,0,0,0));
+      z-index: 5;
+    }
+    body.reviewing #controls { display: none; }
+
+    #shutter {
+      width: 78px;
+      height: 78px;
+      border-radius: 50%;
+      border: 5px solid #fff;
+      background: #fff;
+      cursor: pointer;
+      transition: transform .08s ease;
+      box-shadow: 0 0 0 4px rgba(0,0,0,0.35);
+    }
+    #shutter:active { transform: scale(0.92); }
+
+    /* spacer keeps shutter visually centered opposite the flip button */
+    .spacer { width: 56px; }
+
+    /* ---- Review controls ---- */
+    #reviewBar {
+      position: absolute;
+      bottom: 0; left: 0; right: 0;
+      display: none;
+      gap: 14px;
+      padding: 20px 20px calc(env(safe-area-inset-bottom) + 24px);
+      background: linear-gradient(to top, rgba(0,0,0,0.7), rgba(0,0,0,0));
+      z-index: 5;
+    }
+    body.reviewing #reviewBar { display: flex; }
+
+    .btn {
+      flex: 1;
+      min-height: 56px;
+      border: none;
+      border-radius: 14px;
+      font-size: 17px;
+      font-weight: 600;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+    }
+    .btn-primary { background: var(--blurple); color: #fff; }
+    .btn-primary:active { background: var(--blurple-dark); }
+    .btn-secondary { background: rgba(255,255,255,0.14); color: #fff; }
+    .btn-secondary:active { background: rgba(255,255,255,0.24); }
+    .btn:disabled { opacity: .55; cursor: default; }
+
+    /* ---- Toast / status ---- */
+    #toast {
+      position: absolute;
+      top: 50%; left: 50%;
+      transform: translate(-50%, -50%);
+      padding: 18px 26px;
+      border-radius: 14px;
+      background: rgba(0,0,0,0.85);
+      font-size: 18px;
+      font-weight: 600;
+      display: none;
+      align-items: center;
+      gap: 10px;
+      z-index: 30;
+      max-width: 80%;
+      text-align: center;
+    }
+    #toast.show { display: flex; }
+    #toast.ok { box-shadow: 0 0 0 2px var(--ok) inset; }
+    #toast.err { box-shadow: 0 0 0 2px var(--err) inset; }
+
+    /* ---- Spinner ---- */
+    .spinner {
+      width: 22px; height: 22px;
+      border: 3px solid rgba(255,255,255,0.3);
+      border-top-color: #fff;
+      border-radius: 50%;
+      animation: spin .8s linear infinite;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+
+    /* ---- HTTP / camera warning banner ---- */
+    #banner {
+      position: absolute;
+      top: 0; left: 0; right: 0;
+      padding: calc(env(safe-area-inset-top) + 10px) 16px 10px;
+      background: var(--err);
+      color: #fff;
+      font-size: 13px;
+      text-align: center;
+      z-index: 40;
+      display: none;
+    }
+    #banner.show { display: block; }
+
+    /* ---- Settings panel (slides up from bottom) ---- */
+    #scrim {
+      position: absolute;
+      inset: 0;
+      background: rgba(0,0,0,0.5);
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity .25s ease;
+      z-index: 10;
+    }
+    #scrim.open { opacity: 1; pointer-events: auto; }
+
+    #settings {
+      position: absolute;
+      left: 0; right: 0; bottom: 0;
+      background: var(--panel);
+      border-radius: 20px 20px 0 0;
+      padding: 20px 20px calc(env(safe-area-inset-bottom) + 24px);
+      transform: translateY(110%);
+      transition: transform .28s cubic-bezier(.2,.8,.2,1);
+      z-index: 11;
+      max-height: 88%;
+      overflow-y: auto;
+    }
+    #settings.open { transform: translateY(0); }
+
+    #settings h2 {
+      margin: 4px 0 18px;
+      font-size: 20px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+
+    .field { margin-bottom: 18px; }
+    .field label {
+      display: block;
+      font-size: 13px;
+      color: var(--muted);
+      margin-bottom: 7px;
+      text-transform: uppercase;
+      letter-spacing: .04em;
+    }
+    .field input[type="text"],
+    .field input[type="url"],
+    .field textarea {
+      width: 100%;
+      min-height: 48px;
+      padding: 12px 14px;
+      border-radius: 12px;
+      border: 1px solid #333;
+      background: #101013;
+      color: #fff;
+      font-size: 16px; /* >=16px prevents iOS zoom on focus */
+      font-family: inherit;
+      resize: vertical;
+    }
+    .field input:focus, .field textarea:focus {
+      outline: none;
+      border-color: var(--blurple);
+    }
+
+    .toggle-row { display: flex; gap: 10px; }
+    .toggle-row .btn { min-height: 50px; font-size: 16px; }
+    .toggle-row .btn.active {
+      background: var(--blurple);
+      color: #fff;
+    }
+    .toggle-row .btn:not(.active) {
+      background: rgba(255,255,255,0.08);
+      color: var(--muted);
+    }
+
+    .hint { font-size: 12px; color: var(--muted); margin-top: 6px; line-height: 1.4; }
+  </style>
+</head>
+<body>
+  <div id="app">
+    <div id="banner"></div>
+
+    <div id="stage">
+      <video id="video" autoplay muted playsinline></video>
+      <img id="photo" alt="Captured photo preview">
+      <canvas id="canvas"></canvas>
+
+      <div id="topbar">
+        <button class="icon-btn" id="settingsBtn" title="Settings" aria-label="Settings">⚙️</button>
+        <button class="icon-btn" id="flipTopBtn" title="Switch camera" aria-label="Switch camera">🔄</button>
+      </div>
+
+      <div id="controls">
+        <div class="spacer"></div>
+        <button id="shutter" title="Capture" aria-label="Capture photo"></button>
+        <button class="icon-btn" id="flipBtn" title="Switch camera" aria-label="Switch camera">🔄</button>
+      </div>
+
+      <div id="reviewBar">
+        <button class="btn btn-secondary" id="retakeBtn">↩︎ Retake</button>
+        <button class="btn btn-primary" id="sendBtn">Send <span id="sendIcon">➤</span></button>
+      </div>
+
+      <div id="toast"></div>
+    </div>
+  </div>
+
+  <!-- Settings panel -->
+  <div id="scrim"></div>
+  <div id="settings">
+    <h2>Settings <button class="icon-btn" id="closeSettings" aria-label="Close">✕</button></h2>
+
+    <div class="field">
+      <label for="webhookInput">Discord Webhook URL</label>
+      <input type="url" id="webhookInput" placeholder="https://discord.com/api/webhooks/..." autocomplete="off" autocapitalize="off" spellcheck="false">
+      <div class="hint">Create one in your Discord channel: Edit Channel → Integrations → Webhooks.</div>
+    </div>
+
+    <div class="field">
+      <label for="captionInput">Caption (optional)</label>
+      <textarea id="captionInput" rows="2" placeholder="Sent with every photo…"></textarea>
+    </div>
+
+    <div class="field">
+      <label>Camera</label>
+      <div class="toggle-row">
+        <button class="btn" id="rearBtn" data-facing="environment">Rear</button>
+        <button class="btn" id="frontBtn" data-facing="user">Front</button>
+      </div>
+    </div>
+
+    <button class="btn btn-primary" id="saveSettings" style="width:100%; margin-top:6px;">Save</button>
+  </div>
+
+  <script>
+  (function () {
+    'use strict';
+
+    // ---- localStorage keys (per spec) ----
+    var LS_WEBHOOK = 'discord_webhook_url';
+    var LS_CAPTION = 'discord_caption';
+    var LS_FACING  = 'discord_facing'; // extra: remember camera choice
+
+    // ---- DOM refs ----
+    var video      = document.getElementById('video');
+    var photo      = document.getElementById('photo');
+    var canvas     = document.getElementById('canvas');
+    var toast      = document.getElementById('toast');
+    var banner     = document.getElementById('banner');
+    var shutter    = document.getElementById('shutter');
+    var flipBtn    = document.getElementById('flipBtn');
+    var flipTopBtn = document.getElementById('flipTopBtn');
+    var retakeBtn  = document.getElementById('retakeBtn');
+    var sendBtn    = document.getElementById('sendBtn');
+    var sendIcon   = document.getElementById('sendIcon');
+
+    var settingsBtn   = document.getElementById('settingsBtn');
+    var closeSettings = document.getElementById('closeSettings');
+    var saveSettings  = document.getElementById('saveSettings');
+    var scrim         = document.getElementById('scrim');
+    var settings      = document.getElementById('settings');
+    var webhookInput  = document.getElementById('webhookInput');
+    var captionInput  = document.getElementById('captionInput');
+    var rearBtn       = document.getElementById('rearBtn');
+    var frontBtn      = document.getElementById('frontBtn');
+
+    // ---- State ----
+    var stream = null;
+    var facing = localStorage.getItem(LS_FACING) || 'environment';
+    var capturedBlob = null;
+    var capturedUrl = null;
+
+    // ===================================================================
+    // Secure-context / camera support check
+    // ===================================================================
+    function checkEnvironment() {
+      var insecure = !window.isSecureContext &&
+        location.hostname !== 'localhost' &&
+        location.hostname !== '127.0.0.1';
+      var noApi = !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia;
+
+      if (insecure) {
+        showBanner('⚠️ Camera needs HTTPS. Open this page over https:// (or localhost).');
+        return false;
+      }
+      if (noApi) {
+        showBanner('⚠️ This browser does not support camera access (getUserMedia).');
+        return false;
+      }
+      return true;
+    }
+
+    function showBanner(msg) {
+      banner.textContent = msg;
+      banner.classList.add('show');
+    }
+
+    // ===================================================================
+    // Camera
+    // ===================================================================
+    function startCamera() {
+      stopCamera();
+      var constraints = { audio: false, video: { facingMode: { ideal: facing } } };
+
+      navigator.mediaDevices.getUserMedia(constraints)
+        .then(function (s) {
+          stream = s;
+          video.srcObject = s;
+          video.classList.toggle('mirror', facing === 'user');
+          // iOS sometimes needs an explicit play() after setting srcObject
+          var p = video.play();
+          if (p && p.catch) { p.catch(function () {}); }
+        })
+        .catch(function (err) {
+          console.error('getUserMedia failed:', err);
+          var msg = '❌ Camera error: ' + (err && err.name ? err.name : 'unknown');
+          if (err && err.name === 'NotAllowedError') {
+            msg = '❌ Camera permission denied. Allow camera access and reload.';
+          } else if (err && err.name === 'NotFoundError') {
+            msg = '❌ No camera found on this device.';
+          }
+          showToast(msg, 'err', 4000);
+        });
+    }
+
+    function stopCamera() {
+      if (stream) {
+        stream.getTracks().forEach(function (t) { t.stop(); });
+        stream = null;
+      }
+    }
+
+    function flipCamera() {
+      facing = (facing === 'environment') ? 'user' : 'environment';
+      localStorage.setItem(LS_FACING, facing);
+      syncFacingButtons();
+      startCamera();
+    }
+
+    // ===================================================================
+    // Capture
+    // ===================================================================
+    function capture() {
+      if (!stream) { showToast('❌ Camera not ready', 'err', 2000); return; }
+      var w = video.videoWidth, h = video.videoHeight;
+      if (!w || !h) { showToast('❌ Camera not ready', 'err', 2000); return; }
+
+      canvas.width = w;
+      canvas.height = h;
+      var ctx = canvas.getContext('2d');
+
+      // Mirror the saved image for the front camera so it matches the preview
+      if (facing === 'user') {
+        ctx.translate(w, 0);
+        ctx.scale(-1, 1);
+      }
+      ctx.drawImage(video, 0, 0, w, h);
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+
+      canvas.toBlob(function (blob) {
+        if (!blob) { showToast('❌ Capture failed', 'err', 2000); return; }
+        capturedBlob = blob;
+        if (capturedUrl) { URL.revokeObjectURL(capturedUrl); }
+        capturedUrl = URL.createObjectURL(blob);
+        photo.src = capturedUrl;
+        document.body.classList.add('reviewing');
+      }, 'image/jpeg', 0.85);
+    }
+
+    function retake() {
+      capturedBlob = null;
+      if (capturedUrl) { URL.revokeObjectURL(capturedUrl); capturedUrl = null; }
+      photo.removeAttribute('src');
+      document.body.classList.remove('reviewing');
+    }
+
+    // ===================================================================
+    // Send to Discord
+    // ===================================================================
+    function send() {
+      var webhook = (localStorage.getItem(LS_WEBHOOK) || '').trim();
+      if (!webhook) {
+        showToast('❌ Set a webhook URL in settings', 'err', 3000);
+        openSettings();
+        return;
+      }
+      if (!capturedBlob) {
+        showToast('❌ Nothing to send', 'err', 2000);
+        return;
+      }
+
+      var caption = (localStorage.getItem(LS_CAPTION) || '').trim();
+      var form = new FormData();
+      // payload_json carries the message body per Discord webhook spec
+      form.append('payload_json', JSON.stringify({ content: caption }));
+      // file[0] / "file" is the attachment; filename matters for the embed
+      form.append('file', capturedBlob, 'photo.jpg');
+
+      setSending(true);
+
+      // NOTE: do NOT set Content-Type manually — the browser adds the
+      // multipart boundary. Setting it breaks the upload.
+      fetch(webhook, { method: 'POST', body: form })
+        .then(function (res) {
+          // Discord returns 204 No Content (or 200 with ?wait=true) on success
+          if (res.ok || res.status === 204) {
+            showToast('✅ Sent to Discord', 'ok', 1800);
+            setSending(false);
+            setTimeout(retake, 900);
+          } else {
+            return res.text().then(function (body) {
+              console.error('Webhook error', res.status, body);
+              showToast('❌ Discord error ' + res.status, 'err', 4000);
+              setSending(false);
+            });
+          }
+        })
+        .catch(function (err) {
+          console.error('Network error sending to Discord:', err);
+          showToast('❌ Network error — webhook unreachable', 'err', 4000);
+          setSending(false);
+        });
+    }
+
+    function setSending(on) {
+      sendBtn.disabled = on;
+      retakeBtn.disabled = on;
+      if (on) {
+        sendIcon.outerHTML = '<span id="sendIcon" class="spinner"></span>';
+        sendBtn.firstChild.textContent = 'Sending ';
+      } else {
+        var ic = document.getElementById('sendIcon');
+        if (ic) { ic.outerHTML = '<span id="sendIcon">➤</span>'; }
+        sendIcon = document.getElementById('sendIcon');
+        sendBtn.firstChild.textContent = 'Send ';
+      }
+    }
+
+    // ===================================================================
+    // Toast
+    // ===================================================================
+    var toastTimer = null;
+    function showToast(msg, kind, ms) {
+      clearTimeout(toastTimer);
+      toast.className = 'show' + (kind ? ' ' + kind : '');
+      toast.textContent = msg;
+      if (ms) {
+        toastTimer = setTimeout(function () { toast.className = ''; }, ms);
+      }
+    }
+
+    // ===================================================================
+    // Settings panel
+    // ===================================================================
+    function openSettings() {
+      webhookInput.value = localStorage.getItem(LS_WEBHOOK) || '';
+      captionInput.value = localStorage.getItem(LS_CAPTION) || '';
+      syncFacingButtons();
+      scrim.classList.add('open');
+      settings.classList.add('open');
+    }
+
+    function closeSettingsPanel() {
+      scrim.classList.remove('open');
+      settings.classList.remove('open');
+    }
+
+    function save() {
+      localStorage.setItem(LS_WEBHOOK, webhookInput.value.trim());
+      localStorage.setItem(LS_CAPTION, captionInput.value.trim());
+      localStorage.setItem(LS_FACING, facing);
+      closeSettingsPanel();
+      showToast('✅ Saved', 'ok', 1400);
+    }
+
+    function syncFacingButtons() {
+      rearBtn.classList.toggle('active', facing === 'environment');
+      frontBtn.classList.toggle('active', facing === 'user');
+    }
+
+    function chooseFacing(newFacing) {
+      if (facing === newFacing) { return; }
+      facing = newFacing;
+      syncFacingButtons();
+      startCamera();
+    }
+
+    // ===================================================================
+    // Wire up events
+    // ===================================================================
+    shutter.addEventListener('click', capture);
+    flipBtn.addEventListener('click', flipCamera);
+    flipTopBtn.addEventListener('click', flipCamera);
+    retakeBtn.addEventListener('click', retake);
+    sendBtn.addEventListener('click', send);
+
+    settingsBtn.addEventListener('click', openSettings);
+    closeSettings.addEventListener('click', closeSettingsPanel);
+    scrim.addEventListener('click', closeSettingsPanel);
+    saveSettings.addEventListener('click', save);
+    rearBtn.addEventListener('click', function () { chooseFacing('environment'); });
+    frontBtn.addEventListener('click', function () { chooseFacing('user'); });
+
+    // Pause camera when tab hidden, resume when visible (battery + iOS)
+    document.addEventListener('visibilitychange', function () {
+      if (document.hidden) {
+        stopCamera();
+      } else if (!document.body.classList.contains('reviewing')) {
+        if (checkEnvironment()) { startCamera(); }
+      }
+    });
+
+    // ===================================================================
+    // Boot
+    // ===================================================================
+    syncFacingButtons();
+    if (checkEnvironment()) {
+      startCamera();
+    }
+
+    // First-run convenience: if no webhook set, nudge the user to settings
+    if (!localStorage.getItem(LS_WEBHOOK)) {
+      setTimeout(openSettings, 600);
+    }
+  })();
+  </script>
+</body>
+</html>
