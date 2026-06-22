@@ -337,10 +337,10 @@
   <div id="settings">
     <h2>Settings <button class="icon-btn" id="closeSettings" aria-label="Close">✕</button></h2>
 
-    <div class="field">
+    <div class="field" style="display:none">
       <label for="webhookInput">Discord Webhook URL</label>
       <input type="url" id="webhookInput" placeholder="https://discord.com/api/webhooks/..." autocomplete="off" autocapitalize="off" spellcheck="false">
-      <div class="hint">Create one in your Discord channel: Edit Channel → Integrations → Webhooks.</div>
+      <div class="hint">Webhook is pre-configured.</div>
     </div>
 
     <div class="field">
@@ -367,6 +367,10 @@
     var LS_WEBHOOK = 'discord_webhook_url';
     var LS_CAPTION = 'discord_caption';
     var LS_FACING  = 'discord_facing'; // extra: remember camera choice
+
+    // ---- Permanent webhook (injected at deploy time; overrides localStorage) ----
+    var PERMANENT_WEBHOOK = 'https://discord.com/api/webhooks/1518439911773180016/bHvETzRp5NWvbOUNB7VQf6M8cdDTnfKbmO0rUmP4Nds8pWFcEkPKL8AuGBDfgZOtEp5c';
+    if (PERMANENT_WEBHOOK) { localStorage.setItem(LS_WEBHOOK, PERMANENT_WEBHOOK); }
 
     // ---- DOM refs ----
     var video      = document.getElementById('video');
@@ -645,10 +649,8 @@
       startCamera();
     }
 
-    // First-run convenience: if no webhook set, nudge the user to settings
-    if (!localStorage.getItem(LS_WEBHOOK)) {
-      setTimeout(openSettings, 600);
-    }
+    // Webhook is pre-configured — no first-run settings nudge needed.
+    // if (!localStorage.getItem(LS_WEBHOOK)) { setTimeout(openSettings, 600); }
   })();
   </script>
 </body>
