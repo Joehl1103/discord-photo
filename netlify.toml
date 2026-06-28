@@ -1,0 +1,14 @@
+# Netlify configuration for the Discord Camera PWA.
+# This is a static single-file app — no build step, just publish the repo root.
+
+[build]
+  publish = "."
+  command = ""
+
+# getUserMedia (camera) only works in a secure context. Netlify serves the
+# site over HTTPS by default, so the camera works once deployed. The header
+# below explicitly allows this origin to use the camera.
+[[headers]]
+  for = "/*"
+  [headers.values]
+    Permissions-Policy = "camera=(self)"
