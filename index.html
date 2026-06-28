@@ -301,6 +301,10 @@
     }
 
     .hint { font-size: 12px; color: var(--muted); margin-top: 6px; line-height: 1.4; }
+
+    /* Resolution picker packs four buttons in a row — shrink to fit narrow screens */
+    #resRow { gap: 6px; }
+    #resRow .btn { font-size: 14px; padding: 0 4px; }
   </style>
 </head>
 <body>
@@ -356,6 +360,17 @@
       </div>
     </div>
 
+    <div class="field">
+      <label>Resolution</label>
+      <div class="toggle-row" id="resRow">
+        <button class="btn" data-res="standard">Standard</button>
+        <button class="btn" data-res="high">High</button>
+        <button class="btn" data-res="ultra">Ultra</button>
+        <button class="btn" data-res="max">Max</button>
+      </div>
+      <div class="hint">Higher resolution captures sharper photos for OCR / reading text. Use Ultra or Max for documents; larger files take longer to upload.</div>
+    </div>
+
     <button class="btn btn-primary" id="saveSettings" style="width:100%; margin-top:6px;">Save</button>
   </div>
 
@@ -367,6 +382,24 @@
     var LS_WEBHOOK = 'discord_webhook_url';
     var LS_CAPTION = 'discord_caption';
     var LS_FACING  = 'discord_facing'; // extra: remember camera choice
+    var LS_RES     = 'discord_resolution'; // capture resolution level
+
+    // ---- Resolution levels ----
+    // Requesting a larger stream yields a larger capture, which is what OCR
+    // needs. We ask for an "ideal" size so the browser falls back to the best
+    // the camera supports rather than failing outright. Higher levels also bump
+    // JPEG quality so fine text survives compression.
+    //   - 'max' passes no width/height hint and instead asks the track for the
+    //     highest resolution it advertises (see applyMaxResolution).
+    var RES_LEVELS = {
+      standard: { label: 'Standard', width: 1280, height: 720,  quality: 0.85 },
+      high:     { label: 'High',     width: 1920, height: 1080, quality: 0.92 },
+      ultra:    { label: 'Ultra',    width: 3840, height: 2160, quality: 0.95 },
+      max:      { label: 'Max',      width: null, height: null, quality: 0.97 }
+    };
+    function resLevel() {
+      return RES_LEVELS[localStorage.getItem(LS_RES)] || RES_LEVELS.high;
+    }
 
     // ---- Permanent webhook (injected at deploy time; overrides localStorage) ----
     var PERMANENT_WEBHOOK = 'https://discord.com/api/webhooks/1518439911773180016/bHvETzRp5NWvbOUNB7VQf6M8cdDTnfKbmO0rUmP4Nds8pWFcEkPKL8AuGBDfgZOtEp5c';
@@ -394,10 +427,14 @@
     var captionInput  = document.getElementById('captionInput');
     var rearBtn       = document.getElementById('rearBtn');
     var frontBtn      = document.getElementById('frontBtn');
+    var resRow        = document.getElementById('resRow');
+    var resButtons    = resRow.querySelectorAll('button[data-res]');
 
     // ---- State ----
     var stream = null;
     var facing = localStorage.getItem(LS_FACING) || 'environment';
+    var resKey = RES_LEVELS[localStorage.getItem(LS_RES)] ? localStorage.getItem(LS_RES) : 'high';
+    localStorage.setItem(LS_RES, resKey);
     var capturedBlob = null;
     var capturedUrl = null;
 
@@ -431,13 +468,23 @@
     // ===================================================================
     function startCamera() {
       stopCamera();
-      var constraints = { audio: false, video: { facingMode: { ideal: facing } } };
+      var level = resLevel();
+      var videoConstraints = { facingMode: { ideal: facing } };
+      // Ask for a high "ideal" resolution so OCR has enough pixels. The browser
+      // clamps to what the camera supports, so this never hard-fails.
+      if (level.width && level.height) {
+        videoConstraints.width  = { ideal: level.width };
+        videoConstraints.height = { ideal: level.height };
+      }
+      var constraints = { audio: false, video: videoConstraints };
 
       navigator.mediaDevices.getUserMedia(constraints)
         .then(function (s) {
           stream = s;
           video.srcObject = s;
           video.classList.toggle('mirror', facing === 'user');
+          // For 'Max', push the track to the highest resolution it advertises.
+          applyMaxResolution(s);
           // iOS sometimes needs an explicit play() after setting srcObject
           var p = video.play();
           if (p && p.catch) { p.catch(function () {}); }
@@ -452,6 +499,23 @@
           }
           showToast(msg, 'err', 4000);
         });
+    }
+
+    // For the 'Max' level, read the track's advertised capabilities and bump it
+    // to the largest width/height it reports. Not all browsers expose
+    // getCapabilities()/applyConstraints(); failures are non-fatal.
+    function applyMaxResolution(s) {
+      if (localStorage.getItem(LS_RES) !== 'max') { return; }
+      try {
+        var track = s.getVideoTracks()[0];
+        if (!track || !track.getCapabilities || !track.applyConstraints) { return; }
+        var caps = track.getCapabilities();
+        if (!caps || !caps.width || !caps.height) { return; }
+        track.applyConstraints({
+          width:  { ideal: caps.width.max },
+          height: { ideal: caps.height.max }
+        }).catch(function () {});
+      } catch (e) { /* capability probing unsupported — ignore */ }
     }
 
     function stopCamera() {
@@ -495,7 +559,7 @@
         capturedUrl = URL.createObjectURL(blob);
         photo.src = capturedUrl;
         document.body.classList.add('reviewing');
-      }, 'image/jpeg', 0.85);
+      }, 'image/jpeg', resLevel().quality);
     }
 
     function retake() {
@@ -587,6 +651,7 @@
       webhookInput.value = localStorage.getItem(LS_WEBHOOK) || '';
       captionInput.value = localStorage.getItem(LS_CAPTION) || '';
       syncFacingButtons();
+      syncResButtons();
       scrim.classList.add('open');
       settings.classList.add('open');
     }
@@ -600,6 +665,7 @@
       localStorage.setItem(LS_WEBHOOK, webhookInput.value.trim());
       localStorage.setItem(LS_CAPTION, captionInput.value.trim());
       localStorage.setItem(LS_FACING, facing);
+      localStorage.setItem(LS_RES, resKey);
       closeSettingsPanel();
       showToast('✅ Saved', 'ok', 1400);
     }
@@ -614,6 +680,21 @@
       facing = newFacing;
       syncFacingButtons();
       startCamera();
+    }
+
+    function syncResButtons() {
+      for (var i = 0; i < resButtons.length; i++) {
+        resButtons[i].classList.toggle('active', resButtons[i].getAttribute('data-res') === resKey);
+      }
+    }
+
+    function chooseRes(newRes) {
+      if (resKey === newRes || !RES_LEVELS[newRes]) { return; }
+      resKey = newRes;
+      localStorage.setItem(LS_RES, resKey);
+      syncResButtons();
+      // Restart the stream so the new resolution takes effect immediately.
+      if (!document.body.classList.contains('reviewing')) { startCamera(); }
     }
 
     // ===================================================================
@@ -631,6 +712,11 @@
     saveSettings.addEventListener('click', save);
     rearBtn.addEventListener('click', function () { chooseFacing('environment'); });
     frontBtn.addEventListener('click', function () { chooseFacing('user'); });
+    for (var ri = 0; ri < resButtons.length; ri++) {
+      resButtons[ri].addEventListener('click', function () {
+        chooseRes(this.getAttribute('data-res'));
+      });
+    }
 
     // Pause camera when tab hidden, resume when visible (battery + iOS)
     document.addEventListener('visibilitychange', function () {
@@ -645,6 +731,7 @@
     // Boot
     // ===================================================================
     syncFacingButtons();
+    syncResButtons();
     if (checkEnvironment()) {
       startCamera();
     }
